@@ -270,6 +270,27 @@ function _formatFecha(value) {
     }
 }
 
+// Convierte a Date en hora LOCAL una fecha ISO o el texto que muestra la UI
+// ("27/11/2026, 3:45:12 p. m."). Importante: NO usar new Date("2026-11-27"),
+// porque JavaScript lo toma como medianoche UTC y en Colombia (UTC-5) queda
+// en el día anterior; por eso las ventas de hoy no aparecían en reportes.
+function _parseFechaLocal(value) {
+    if (!value) return new Date(NaN);
+    if (value instanceof Date) return value;
+    const s = String(value).trim();
+    const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:,?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([ap])?)?/i);
+    if (m) {
+        let h = parseInt(m[4] || '0', 10);
+        const ampm = (m[7] || '').toLowerCase();
+        if (ampm === 'p' && h < 12) h += 12;
+        if (ampm === 'a' && h === 12) h = 0;
+        return new Date(+m[3], +m[2] - 1, +m[1], h, +(m[5] || 0), +(m[6] || 0));
+    }
+    const soloFecha = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (soloFecha) return new Date(+soloFecha[1], +soloFecha[2] - 1, +soloFecha[3]);
+    return new Date(s);
+}
+
 async function _cargarConfiguracionDesdeDB() {
     const sb = _ensureSupabase();
     const { data, error } = await sb.from('configuracion').select('*').eq('id', 1).maybeSingle();
@@ -1531,7 +1552,19 @@ window.generarFactura = async function() {
         // Limpiar venta
         limpiarVenta();
 
-        mostrarAlerta(`Factura #${numeroFactura} generada correctamente`, 'success');
+        if (tipoPago === 'adeuda') {
+            try {
+                const deudaTotal = await obtenerDeudaCliente(cliente);
+                const anterior = deudaTotal - total;
+                mostrarAlerta(anterior > 0.009
+                    ? `Factura #${numeroFactura} fiada. ${cliente} debía ${formatearPesos(anterior)}; ahora debe ${formatearPesos(deudaTotal)}`
+                    : `Factura #${numeroFactura} fiada. ${cliente} debe ${formatearPesos(deudaTotal)}`, 'success');
+            } catch (e) {
+                mostrarAlerta(`Factura #${numeroFactura} generada correctamente`, 'success');
+            }
+        } else {
+            mostrarAlerta(`Factura #${numeroFactura} generada correctamente`, 'success');
+        }
 
     } catch (error) {
         mostrarAlerta(`Error al generar factura: ${error.message}`, 'danger');
@@ -1620,6 +1653,57 @@ async function guardarDeuda(venta) {
     await agregarFilaHoja('Deudas', filaDeuda);
 }
 
+// =================== DEUDORES (agrupados por cliente, con abonos) ===================
+// Cada fiado sigue siendo una fila en "deudores" (una por factura), pero en pantalla
+// se agrupan por cliente: si el cliente vuelve a fiar, su deuda se suma a la anterior.
+// Un abono se aplica a las facturas más antiguas primero: las que quedan cubiertas
+// pasan a 'pagado' y la que queda a medias se reduce al saldo pendiente.
+let deudoresAgrupados = [];
+
+function _claveCliente(nombre) {
+    return String(nombre || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function escapeHtml(t) {
+    return String(t ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function _leerDeudasPendientes() {
+    const sb = _ensureSupabase();
+    const { data, error } = await sb
+        .from('deudores')
+        .select('*')
+        .eq('estado', 'pendiente')
+        .order('fecha', { ascending: true })
+        .order('numero_factura', { ascending: true });
+    if (error) throw error;
+    return data || [];
+}
+
+function _agruparDeudas(filas) {
+    const grupos = {};
+    filas.forEach(r => {
+        const clave = _claveCliente(r.cliente);
+        if (!grupos[clave]) {
+            grupos[clave] = { clave, cliente: String(r.cliente || '').trim().replace(/\s+/g, ' ') || 'Cliente', telefono: '', total: 0, facturas: [] };
+        }
+        const g = grupos[clave];
+        g.total += parseFloat(r.total) || 0;
+        g.facturas.push(r);
+        if (r.telefono && r.telefono !== 'N/A') g.telefono = r.telefono;
+    });
+    return Object.values(grupos).sort((a, b) => b.total - a.total);
+}
+
+// Saldo pendiente actual de un cliente (para avisar al fiar)
+async function obtenerDeudaCliente(cliente) {
+    const clave = _claveCliente(cliente);
+    const filas = await _leerDeudasPendientes();
+    return filas
+        .filter(r => _claveCliente(r.cliente) === clave)
+        .reduce((sum, r) => sum + (parseFloat(r.total) || 0), 0);
+}
+
 // Cargar deudores
 window.cargarDeudores = async function() {
     if (!isConfigured) {
@@ -1632,10 +1716,11 @@ window.cargarDeudores = async function() {
     btnCargar.innerHTML = '<span class="loading"></span> CARGANDO...';
 
     try {
-        const datos = await leerHoja('Deudas');
-        
-        if (datos.length <= 1) {
-            document.getElementById('tablaDeudores').querySelector('tbody').innerHTML = `
+        deudoresAgrupados = _agruparDeudas(await _leerDeudasPendientes());
+        const tbody = document.getElementById('tablaDeudores').querySelector('tbody');
+
+        if (deudoresAgrupados.length === 0) {
+            tbody.innerHTML = `
                 <tr>
                     <td colspan="7" style="text-align: center; padding: 30px; color: #999;">
                         No hay deudores registrados
@@ -1647,39 +1732,43 @@ window.cargarDeudores = async function() {
             return;
         }
 
-        // Filtrar solo las deudas pendientes
-        const deudores = datos.slice(1).filter(row => row[6] === 'pendiente');
-        
         let totalDeuda = 0;
         let html = '';
-        
-        deudores.forEach((deuda, index) => {
-            const [numeroFactura, fecha, cliente, telefono, productos, monto, estado] = deuda;
-            const montoNum = parseFloat(monto) || 0;
-            totalDeuda += montoNum;
-            
+
+        deudoresAgrupados.forEach((g, idx) => {
+            totalDeuda += g.total;
+            const facturasTxt = g.facturas.map(f => '#' + f.numero_factura).join(', ');
+            const ultimaFecha = _formatFecha(g.facturas[g.facturas.length - 1].fecha);
+            const detalle = g.facturas.map(f =>
+                `<div style="font-size:0.85em;">#${f.numero_factura} · ${_formatFecha(f.fecha)} · ${escapeHtml(_normalizeProductosField(f.productos).join(', '))} · <b>${formatearPesos(parseFloat(f.total) || 0)}</b></div>`
+            ).join('');
+
             html += `
                 <tr>
-                    <td>${cliente}</td>
-                    <td>${telefono}</td>
-                    <td>#${numeroFactura}</td>
-                    <td>${fecha}</td>
-                    <td>${productos}</td>
-                    <td style="font-weight: bold; color: #dc3545;">${formatearPesos(montoNum)}</td>
-                    <td>
-                        <button class="btn btn-success" onclick="pagarDeuda(${numeroFactura})" 
+                    <td><b>${escapeHtml(g.cliente)}</b></td>
+                    <td>${escapeHtml(g.telefono || 'N/A')}</td>
+                    <td>${facturasTxt}</td>
+                    <td>${ultimaFecha}</td>
+                    <td>${detalle}</td>
+                    <td style="font-weight: bold; color: #dc3545;">${formatearPesos(g.total)}</td>
+                    <td style="white-space: nowrap;">
+                        <button class="btn btn-warning" onclick="abonarDeuda(${idx})"
+                            style="padding: 8px 15px; font-size: 0.9em; margin-bottom: 4px;">
+                            ABONAR
+                        </button>
+                        <button class="btn btn-success" onclick="pagarDeuda(${idx})"
                             style="padding: 8px 15px; font-size: 0.9em;">
-                            PAGAR
+                            PAGAR TODO
                         </button>
                     </td>
                 </tr>
             `;
         });
 
-        document.getElementById('tablaDeudores').querySelector('tbody').innerHTML = html;
+        tbody.innerHTML = html;
         document.getElementById('totalDeuda').textContent = formatearPesos(totalDeuda);
-        document.getElementById('cantidadDeudores').textContent = deudores.length;
-        
+        document.getElementById('cantidadDeudores').textContent = deudoresAgrupados.length;
+
         const statusElement = document.getElementById('deudoresStatus');
         if (statusElement) {
             statusElement.className = 'connection-status status-connected';
@@ -1699,50 +1788,97 @@ window.cargarDeudores = async function() {
     }
 };
 
-// Pagar deuda
-window.pagarDeuda = async function(numeroFactura) {
-    if (!confirm('¿Confirmar el pago de esta deuda?')) return;
+// Aplica un pago (abono o total) a las deudas pendientes de un cliente.
+// Devuelve el saldo que queda.
+async function _aplicarPagoCliente(grupo, monto, esPagoTotal) {
+    const sb = _ensureSupabase();
+    const fechaPagoISO = new Date().toISOString();
+    // Fecha LOCAL (no UTC) para que pagos nocturnos no caigan al día siguiente
+    const fechaSolo = _hoy();
+
+    // Releer de la base para trabajar con saldos actualizados (más antiguas primero)
+    const facturas = (await _leerDeudasPendientes()).filter(r => _claveCliente(r.cliente) === grupo.clave);
+    const saldo = facturas.reduce((s, r) => s + (parseFloat(r.total) || 0), 0);
+    if (facturas.length === 0 || saldo <= 0) throw new Error('Este cliente ya no tiene deudas pendientes');
+
+    if (esPagoTotal) monto = saldo;
+    if (monto > saldo + 0.01) throw new Error(`El abono (${formatearPesos(monto)}) es mayor que la deuda (${formatearPesos(saldo)})`);
+
+    let restante = monto;
+    for (const f of facturas) {
+        if (restante <= 0.009) break;
+        const totalFact = parseFloat(f.total) || 0;
+        if (restante >= totalFact - 0.009) {
+            // Factura cubierta completamente
+            const { error } = await sb.from('deudores')
+                .update({ estado: 'pagado', fecha_pago: fechaPagoISO })
+                .eq('numero_factura', f.numero_factura)
+                .eq('estado', 'pendiente');
+            if (error) throw error;
+            restante -= totalFact;
+        } else {
+            // Abono parcial: la factura sigue pendiente, solo por el saldo restante
+            const { error } = await sb.from('deudores')
+                .update({ total: Math.round((totalFact - restante) * 100) / 100 })
+                .eq('numero_factura', f.numero_factura)
+                .eq('estado', 'pendiente');
+            if (error) throw error;
+            restante = 0;
+        }
+    }
+
+    const nuevoSaldo = Math.max(0, saldo - monto);
+    const facturasTxt = facturas.map(f => '#' + String(f.numero_factura).padStart(6, '0')).join(', ');
+    const concepto = (nuevoSaldo > 0.009 ? 'Abono deuda - ' : 'Pago deuda - ')
+        + (grupo.cliente || 'Cliente') + ' (Fact. ' + facturasTxt + ')';
+    const { error: errCaja } = await sb.from('ingresos_caja').insert({ concepto, monto, fecha: fechaSolo });
+    if (errCaja) throw errCaja;
+
+    return nuevoSaldo;
+}
+
+// Abonar (pago parcial) a la deuda de un cliente
+window.abonarDeuda = async function(idx) {
+    const grupo = deudoresAgrupados[idx];
+    if (!grupo) return;
+
+    const entrada = prompt(
+        `Deuda actual de ${grupo.cliente}: ${formatearPesos(grupo.total)}\n\n¿Cuánto va a abonar? (COP, sin puntos)`
+    );
+    if (entrada === null) return;
+    // Acepta "20000", "20.000" o "$20.000"
+    const monto = parseFloat(String(entrada).replace(/[^\d,]/g, '').replace(',', '.'));
+    if (!monto || monto <= 0) {
+        mostrarAlerta('Ingrese un monto de abono válido', 'warning');
+        return;
+    }
+    if (monto > grupo.total + 0.01) {
+        mostrarAlerta(`El abono no puede ser mayor que la deuda (${formatearPesos(grupo.total)})`, 'warning');
+        return;
+    }
+    if (!confirm(`¿Registrar abono de ${formatearPesos(monto)} para ${grupo.cliente}?\n\nQuedará debiendo: ${formatearPesos(grupo.total - monto)}`)) return;
 
     try {
-        const sb = _ensureSupabase();
-        const num = parseInt(numeroFactura) || 0;
-        if (!num) throw new Error('Número de factura inválido');
+        const saldo = await _aplicarPagoCliente(grupo, monto, false);
+        mostrarAlerta(saldo > 0.009
+            ? `✅ Abono registrado en caja. ${grupo.cliente} queda debiendo ${formatearPesos(saldo)}`
+            : `✅ Deuda de ${grupo.cliente} pagada por completo`, 'success');
+        await cargarDeudores();
+    } catch (error) {
+        console.error('❌ Error registrando abono:', error);
+        mostrarAlerta(`Error al registrar abono: ${error.message || error}`, 'danger');
+    }
+};
 
-        // Leer datos de la deuda antes de marcarla (para registrar ingreso en caja)
-        const { data: deudaData, error: errLeer } = await sb
-            .from('deudores')
-            .select('cliente, total, fecha')
-            .eq('numero_factura', num)
-            .eq('estado', 'pendiente')
-            .maybeSingle();
-        if (errLeer) throw errLeer;
+// Pagar toda la deuda de un cliente
+window.pagarDeuda = async function(idx) {
+    const grupo = deudoresAgrupados[idx];
+    if (!grupo) return;
+    if (!confirm(`¿Confirmar el pago TOTAL de la deuda de ${grupo.cliente} por ${formatearPesos(grupo.total)}?`)) return;
 
-        // Guardar timestamp real (fecha + hora)
-        const fechaPagoISO = new Date().toISOString();
-        // CORRECCIÓN: usar la fecha en hora LOCAL (no UTC) para evitar que pagos
-        // nocturnos (después de las 7pm en Colombia) se registren al día siguiente.
-        const fechaSolo = _hoy(); // YYYY-MM-DD en hora local
-
-        // Actualizar SOLO la fila correspondiente (no reinsertar todo)
-        const { error } = await sb
-            .from('deudores')
-            .update({ estado: 'pagado', fecha_pago: fechaPagoISO })
-            .eq('numero_factura', num)
-            .eq('estado', 'pendiente');
-
-        if (error) throw error;
-
-        // Registrar automáticamente en ingresos_caja
-        if (deudaData) {
-            const concepto = 'Pago deuda - ' + (deudaData.cliente || 'Cliente') + ' (Fact. #' + String(num).padStart(6, '0') + ')';
-            await sb.from('ingresos_caja').insert({
-                concepto: concepto,
-                monto: parseFloat(deudaData.total) || 0,
-                fecha: fechaSolo
-            });
-        }
-
-        mostrarAlerta('✅ Deuda marcada como pagada e ingreso registrado en caja', 'success');
+    try {
+        await _aplicarPagoCliente(grupo, grupo.total, true);
+        mostrarAlerta('✅ Deuda pagada e ingreso registrado en caja', 'success');
         await cargarDeudores();
     } catch (error) {
         console.error('❌ Error pagando deuda:', error);
@@ -1906,13 +2042,7 @@ window.cargarReportes = async function() {
                 const venta = ventasData[i];
                 if (venta[1] && venta[4]) {
                     // CORRECCIÓN: Parsear fecha de la venta de forma robusta
-                    let d = new Date(venta[1]);
-                    if (isNaN(d.getTime())) {
-                         const parts = String(venta[1]).split(',')[0].trim().split('/');
-                         if (parts.length === 3) {
-                             d = new Date(`${parts[2]}-${parts[1]}-${parts[0]}`);
-                         }
-                    }
+                    let d = _parseFechaLocal(venta[1]);
 
                     const fechaVentaKey = !isNaN(d.getTime()) 
                         ? (d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'))
@@ -2008,6 +2138,7 @@ window.cargarReportes = async function() {
             }
 
             document.getElementById('totalVentasHoy').textContent = formatearPesos(totalHoy);
+            actualizarTarjetaVentasDia(); // respeta el día filtrado, si lo hay
             document.getElementById('totalVentasMes').textContent = formatearPesos(totalMes);
             document.getElementById('totalVentasHistorico').textContent = formatearPesos(totalHistorico);
             document.getElementById('gananciasMes').textContent = formatearPesos(gananciasMes);
@@ -2033,6 +2164,7 @@ window.cargarReportes = async function() {
             }
 
             document.getElementById('totalVentasHoy').textContent = '$0.00';
+            actualizarTarjetaVentasDia();
             document.getElementById('totalVentasMes').textContent = '$0.00';
             document.getElementById('totalVentasHistorico').textContent = '$0.00';
             document.getElementById('gananciasMes').textContent = '$0.00';
@@ -2770,6 +2902,41 @@ async function obtenerUsuarioActual() {
     return null;
 }
 
+// =================== TARJETA "VENTAS DEL DÍA" ===================
+// Muestra las ventas de hoy, o las del día filtrado cuando "Desde" y "Hasta"
+// son el mismo día. El usuario restringido (manga) siempre ve solo hoy,
+// porque no tiene permiso para ver ventas de otros periodos.
+let usuarioReportesRestringido = false;
+
+function _claveDia(d) {
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+function actualizarTarjetaVentasDia() {
+    const valorEl = document.getElementById('totalVentasHoy');
+    if (!valorEl) return;
+    const labelEl = valorEl.parentElement ? valorEl.parentElement.querySelector('.stat-label') : null;
+
+    const hoyKey = _claveDia(new Date());
+    const desde = (document.getElementById('filtroFechaDesde') || {}).value || '';
+    const hasta = (document.getElementById('filtroFechaHasta') || {}).value || '';
+
+    let diaKey = hoyKey;
+    if (!usuarioReportesRestringido && desde && desde === hasta) diaKey = desde;
+
+    const total = (ventasCompletasData || []).reduce((sum, v) => {
+        const d = v.fechaObj;
+        if (!d || isNaN(d.getTime()) || _claveDia(d) !== diaKey) return sum;
+        return sum + (Number(v.total) || 0);
+    }, 0);
+
+    valorEl.textContent = formatearPesos(total);
+    if (labelEl) {
+        const [y, m, dd] = diaKey.split('-');
+        labelEl.textContent = diaKey === hoyKey ? 'VENTAS DE HOY' : `VENTAS DEL ${dd}/${m}/${y}`;
+    }
+}
+
 // Restaurar todas las tarjetas a su estado normal
 function restaurarTodasTarjetas() {
     const idsATarjetas = [
@@ -2802,6 +2969,9 @@ async function aplicarRestriccionesPerfil() {
 
     // Primero restaurar todas las tarjetas
     restaurarTodasTarjetas();
+
+    usuarioReportesRestringido = (usuarioActual === 'manga');
+    actualizarTarjetaVentasDia();
 
     // Si es usuario "manga", aplicar restricciones
     if (usuarioActual === 'manga') {
@@ -2874,6 +3044,7 @@ function aplicarFiltrosReportes() {
     if (ventasCompletasData.length === 0) {
         actualizarTablaUltimasVentas([]);
         actualizarEstadisticasFiltradas([]);
+        actualizarTarjetaVentasDia();
         return;
     }
 
@@ -2929,6 +3100,7 @@ function aplicarFiltrosReportes() {
 
     // Actualizar estadísticas con datos filtrados
     actualizarEstadisticasFiltradas(datosFiltrados);
+    actualizarTarjetaVentasDia();
 
     // Mostrar mensaje si hay filtros activos
     const hayFiltrosActivos = filtroFechaDesde || filtroFechaHasta || filtroCliente || filtroProducto;
