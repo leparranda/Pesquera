@@ -1447,9 +1447,30 @@ window.generarFactura = async function() {
         return;
     }
 
-    const cliente = document.getElementById('nombreCliente').value || 'Cliente General';
+    let cliente = (document.getElementById('nombreCliente').value || '').trim().replace(/\s+/g, ' ') || 'Cliente General';
     const telefono = document.getElementById('telefonoCliente').value || 'N/A';
     const tipoPago = document.getElementById('tipoPago').value;
+
+    // Si se fía con un nombre parecido al de alguien que ya debe, preguntar si es la misma persona
+    if (tipoPago === 'adeuda') {
+        try {
+            const parecido = await _buscarDeudorParecido(cliente);
+            if (parecido) {
+                const mismo = confirm(
+                    `Ya existe un cliente con un nombre parecido:\n\n  "${parecido.cliente}" — debe ${formatearPesos(parecido.total)}\n\n` +
+                    `¿"${cliente}" es la misma persona?\n\n` +
+                    `ACEPTAR = sí, sumar a la deuda de "${parecido.cliente}"\n` +
+                    `CANCELAR = no, es un cliente nuevo`
+                );
+                if (mismo) {
+                    cliente = parecido.cliente;
+                    document.getElementById('nombreCliente').value = cliente;
+                }
+            }
+        } catch (e) {
+            console.warn('⚠️ No se pudo revisar nombres parecidos:', e);
+        }
+    }
 
     // Obtener información de descuento global
     const tipoDescuentoGlobal = document.getElementById('tipoDescuentoGlobal').value;
@@ -1555,6 +1576,7 @@ window.generarFactura = async function() {
         if (tipoPago === 'adeuda') {
             try {
                 const deudaTotal = await obtenerDeudaCliente(cliente);
+                actualizarAutocompletarClientes(true);
                 const anterior = deudaTotal - total;
                 mostrarAlerta(anterior > 0.009
                     ? `Factura #${numeroFactura} fiada. ${cliente} debía ${formatearPesos(anterior)}; ahora debe ${formatearPesos(deudaTotal)}`
@@ -1661,7 +1683,9 @@ async function guardarDeuda(venta) {
 let deudoresAgrupados = [];
 
 function _claveCliente(nombre) {
-    return String(nombre || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    // Ignora mayúsculas, tildes (José = Jose), la ñ y los espacios de más
+    return String(nombre || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
 function escapeHtml(t) {
@@ -1768,6 +1792,7 @@ window.cargarDeudores = async function() {
         tbody.innerHTML = html;
         document.getElementById('totalDeuda').textContent = formatearPesos(totalDeuda);
         document.getElementById('cantidadDeudores').textContent = deudoresAgrupados.length;
+        _deudoresAutocompletarHora = 0; // refrescar la lista de autocompletar en la próxima venta
 
         const statusElement = document.getElementById('deudoresStatus');
         if (statusElement) {
@@ -1885,6 +1910,85 @@ window.pagarDeuda = async function(idx) {
         mostrarAlerta(`Error al marcar deuda como pagada: ${error.message || error}`, 'danger');
     }
 };
+
+// =================== CLIENTES: AUTOCOMPLETAR Y NOMBRES PARECIDOS ===================
+// Evita que una misma persona quede con dos deudas por escribir su nombre distinto.
+
+// Distancia de edición (cuántas letras hay que cambiar para pasar de a a b)
+function _distanciaNombres(a, b) {
+    if (a === b) return 0;
+    const prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+        let diag = prev[0];
+        prev[0] = i;
+        for (let j = 1; j <= b.length; j++) {
+            const tmp = prev[j];
+            prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+            diag = tmp;
+        }
+    }
+    return prev[b.length];
+}
+
+// ¿Dos claves de cliente (ya normalizadas) parecen la misma persona?
+function _nombresParecidos(a, b) {
+    if (!a || !b || a === b) return false;
+    // Errores al escribir: 1 letra en nombres cortos, 2 en nombres largos
+    const tolerancia = Math.min(a.length, b.length) >= 8 ? 2 : 1;
+    if (_distanciaNombres(a, b) <= tolerancia) return true;
+    // Nombre incompleto: "juan" vs "juan perez" (todas las palabras del corto están en el largo)
+    const pa = a.split(' '), pb = b.split(' ');
+    const [corto, largo] = pa.length <= pb.length ? [pa, pb] : [pb, pa];
+    if (corto.length < largo.length && corto.every(p => p.length >= 3 && largo.includes(p))) return true;
+    return false;
+}
+
+const _CLIENTES_GENERICOS = ['cliente general', 'cliente', 'n/a', ''];
+
+// Busca un deudor existente con nombre parecido (no idéntico) al escrito
+async function _buscarDeudorParecido(nombre) {
+    const clave = _claveCliente(nombre);
+    if (_CLIENTES_GENERICOS.includes(clave)) return null;
+    const grupos = _agruparDeudas(await _leerDeudasPendientes());
+    if (grupos.some(g => g.clave === clave)) return null; // ya existe exacto: se suma solo
+    return grupos.find(g => _nombresParecidos(clave, g.clave)) || null;
+}
+
+// Lista de autocompletar del campo "Cliente" con los clientes que tienen deuda
+let _deudoresAutocompletar = [];
+let _deudoresAutocompletarHora = 0;
+
+async function actualizarAutocompletarClientes(forzar) {
+    if (!isConfigured) return;
+    if (!forzar && Date.now() - _deudoresAutocompletarHora < 30000) return;
+    try {
+        _deudoresAutocompletar = _agruparDeudas(await _leerDeudasPendientes());
+        _deudoresAutocompletarHora = Date.now();
+        const lista = document.getElementById('listaClientesDeudores');
+        if (!lista) return;
+        lista.innerHTML = _deudoresAutocompletar.map(g =>
+            `<option value="${escapeHtml(g.cliente)}">Debe ${formatearPesos(g.total)}</option>`
+        ).join('');
+    } catch (e) {
+        console.warn('⚠️ No se pudo cargar la lista de clientes con deuda:', e);
+    }
+}
+
+// Si se elige un cliente de la lista, completar su teléfono si está vacío
+function _alElegirCliente() {
+    const nombreEl = document.getElementById('nombreCliente');
+    const telEl = document.getElementById('telefonoCliente');
+    if (!nombreEl || !telEl || telEl.value) return;
+    const g = _deudoresAutocompletar.find(x => x.clave === _claveCliente(nombreEl.value));
+    if (g && g.telefono) telEl.value = g.telefono;
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+    const nombreEl = document.getElementById('nombreCliente');
+    if (!nombreEl) return;
+    nombreEl.addEventListener('focus', () => actualizarAutocompletarClientes(false));
+    nombreEl.addEventListener('change', _alElegirCliente);
+});
 
 // Generar HTML de factura
 function generarHTMLFactura(venta, productos, cliente, telefono) {
